@@ -40,6 +40,8 @@ def _task_response(task: Task) -> TaskResponse:
     return TaskResponse(
         id=task.id,
         title=task.title,
+        task_type=task.task_type,
+        task=task.task,
         status=task.status,
         created_at=task.created_at,
         updated_at=task.updated_at,
@@ -178,7 +180,11 @@ def create_app(task_store: TaskStore | None = None) -> FastAPI:
         body: CreateTaskRequest, request: Request
     ) -> TaskResponse:
         _authorize_admin(request)
-        task = _store_for_request(request).create_task(body.title)
+        task = _store_for_request(request).create_task(
+            body.title,
+            task_type=body.task_type,
+            task=body.task,
+        )
         return _task_response(task)
 
     @application.post(
@@ -187,7 +193,9 @@ def create_app(task_store: TaskStore | None = None) -> FastAPI:
     def claim_task(body: ClaimRequest, request: Request) -> TaskResponse | None:
         _authorize_worker(request, body.worker_id)
         task = _store_for_request(request).claim_next_task(
-            body.worker_id, lease_seconds=body.lease_seconds
+            body.worker_id,
+            lease_seconds=body.lease_seconds,
+            task_type=body.task_type,
         )
         return _task_response(task) if task is not None else None
 

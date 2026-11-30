@@ -33,8 +33,31 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual("Prepare release notes", task.title)
         self.assertEqual(TaskStatus.PENDING, task.status)
         self.assertIsNone(task.worker_id)
+        self.assertIsNone(task.task_type)
+        self.assertIsNone(task.task)
         self.assertEqual([task], self.store.list_tasks())
         self.assertEqual([task], self.store.list_tasks(TaskStatus.PENDING))
+
+    def test_typed_task_content_is_persisted(self) -> None:
+        task = self.store.create_task(
+            "Analyze PHP file",
+            task_type="php",
+            task=r"C:\repo\src\index.php",
+        )
+
+        reopened_store = TaskStore(self.database_path)
+        persisted = reopened_store.list_tasks()[0]
+
+        self.assertEqual("php", task.task_type)
+        self.assertEqual(r"C:\repo\src\index.php", task.task)
+        self.assertEqual(task, persisted)
+
+    def test_task_type_and_task_must_be_provided_together(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.create_task("Incomplete", task_type="php")
+        with self.assertRaises(ValueError):
+            self.store.create_task("Incomplete", task="src/index.php")
+        self.assertEqual([], self.store.list_tasks())
 
     def test_empty_title_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -84,6 +107,24 @@ class TaskStoreTests(unittest.TestCase):
         assert first_claim is not None
         self.assertEqual(task.id, first_claim.id)
         self.assertIsNone(second_claim)
+
+    def test_claim_type_filter_skips_other_task_types(self) -> None:
+        python_task = self.store.create_task(
+            "Python task", task_type="python", task="src/main.py"
+        )
+        php_task = self.store.create_task(
+            "PHP task", task_type="php", task="src/index.php"
+        )
+
+        claim = self.store.claim_next_task("worker-php", task_type="php")
+
+        self.assertIsNotNone(claim)
+        assert claim is not None
+        self.assertEqual(php_task.id, claim.id)
+        self.assertEqual("php", claim.task_type)
+        self.assertEqual("src/index.php", claim.task)
+        self.assertEqual(TaskStatus.PENDING, self.store.list_tasks()[0].status)
+        self.assertEqual(python_task.id, self.store.list_tasks()[0].id)
 
     def test_concurrent_workers_cannot_claim_the_same_task(self) -> None:
         task = self.store.create_task("Competing workers")
@@ -231,6 +272,8 @@ class TaskStoreTests(unittest.TestCase):
 
         migrated = migrated_store.list_tasks()[0]
         self.assertEqual(TaskStatus.RUNNING, migrated.status)
+        self.assertIsNone(migrated.task_type)
+        self.assertIsNone(migrated.task)
         self.assertIsNotNone(migrated.lease_token)
         self.assertIsNotNone(migrated.lease_expires_at)
         self.assertEqual(0, migrated_store.requeue_expired_tasks())

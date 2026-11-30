@@ -93,6 +93,8 @@ class TaskApiTests(unittest.TestCase):
     def test_health_create_claim_heartbeat_and_complete(self) -> None:
         self.assertEqual({"status": "ok"}, self.client.get("/health").json())
         claimed = self.create_and_claim()
+        self.assertIsNone(claimed["task_type"])
+        self.assertIsNone(claimed["task"])
 
         heartbeat = self.client.post(
             "/api/v1/worker/heartbeat",
@@ -135,6 +137,79 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(
             result, json.loads(self.store.list_tasks()[0].result_json or "null")
         )
+
+    def test_typed_task_creation_and_claim_response_fields(self) -> None:
+        created = self.client.post(
+            "/api/v1/tasks",
+            json={
+                "title": "Analyze PHP file",
+                "task_type": "php",
+                "task": r"C:\repo\src\index.php",
+            },
+            headers=self.admin_auth(),
+        )
+        claim = self.client.post(
+            "/api/v1/worker/claim",
+            json={"worker_id": "worker-a", "task_type": "php"},
+            headers=self.auth(),
+        )
+
+        self.assertEqual(201, created.status_code)
+        self.assertEqual("php", created.json()["task_type"])
+        self.assertEqual(r"C:\repo\src\index.php", created.json()["task"])
+        self.assertEqual(200, claim.status_code)
+        claimed = claim.json()
+        self.assertEqual("php", claimed["task_type"])
+        self.assertEqual(r"C:\repo\src\index.php", claimed["task"])
+        self.assertEqual("running", claimed["status"])
+        self.assertIsNotNone(claimed["id"])
+        self.assertIsNotNone(claimed["lease_expires_at"])
+        self.assertIsNotNone(claimed["lease_token"])
+
+    def test_typed_claim_skips_other_task_types_and_legacy_tasks(self) -> None:
+        legacy = self.client.post(
+            "/api/v1/tasks",
+            json={"title": "Legacy title-only task"},
+            headers=self.admin_auth(),
+        )
+        python = self.client.post(
+            "/api/v1/tasks",
+            json={"title": "Python task", "task_type": "python", "task": "x.py"},
+            headers=self.admin_auth(),
+        )
+        no_php_task = self.client.post(
+            "/api/v1/worker/claim",
+            json={"worker_id": "worker-a", "task_type": "php"},
+            headers=self.auth(),
+        )
+        claim_python = self.client.post(
+            "/api/v1/worker/claim",
+            json={"worker_id": "worker-a", "task_type": "python"},
+            headers=self.auth(),
+        )
+
+        self.assertEqual(201, legacy.status_code)
+        self.assertEqual(201, python.status_code)
+        self.assertIsNone(no_php_task.json())
+        self.assertEqual(python.json()["id"], claim_python.json()["id"])
+        self.assertEqual("python", claim_python.json()["task_type"])
+        self.assertEqual("pending", self.store.list_tasks()[0].status.value)
+
+    def test_task_type_and_task_must_be_provided_together_via_api(self) -> None:
+        only_type = self.client.post(
+            "/api/v1/tasks",
+            json={"title": "Incomplete", "task_type": "php"},
+            headers=self.admin_auth(),
+        )
+        only_task = self.client.post(
+            "/api/v1/tasks",
+            json={"title": "Incomplete", "task": "src/index.php"},
+            headers=self.admin_auth(),
+        )
+
+        self.assertEqual(422, only_type.status_code)
+        self.assertEqual(422, only_task.status_code)
+        self.assertEqual([], self.store.list_tasks())
 
     def test_task_creation_requires_manager_token_separate_from_worker_tokens(
         self,

@@ -45,6 +45,8 @@ class Task:
     created_at: str
     updated_at: str
     worker_id: str | None
+    task_type: str | None = None
+    task: str | None = None
     lease_expires_at: str | None = None
     lease_token: str | None = None
     result_json: str | None = None
@@ -59,6 +61,8 @@ class Task:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             worker_id=row["worker_id"],
+            task_type=row["task_type"],
+            task=row["task"],
             lease_expires_at=row["lease_expires_at"],
             lease_token=row["lease_token"],
             result_json=row["result_json"],
@@ -139,6 +143,8 @@ class TaskStore:
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+                    task_type TEXT,
+                    task TEXT,
                     status TEXT NOT NULL CHECK (
                         status IN ('pending', 'running', 'completed', 'failed')
                     ),
@@ -160,6 +166,10 @@ class TaskStore:
                 connection.execute(
                     "ALTER TABLE tasks ADD COLUMN lease_expires_at TEXT"
                 )
+            if "task_type" not in columns:
+                connection.execute("ALTER TABLE tasks ADD COLUMN task_type TEXT")
+            if "task" not in columns:
+                connection.execute("ALTER TABLE tasks ADD COLUMN task TEXT")
             if "lease_token" not in columns:
                 connection.execute("ALTER TABLE tasks ADD COLUMN lease_token TEXT")
             if "result_json" not in columns:
@@ -196,20 +206,44 @@ class TaskStore:
         finally:
             connection.close()
 
-    def create_task(self, title: str) -> Task:
+    def create_task(
+        self,
+        title: str,
+        *,
+        task_type: str | None = None,
+        task: str | None = None,
+    ) -> Task:
         normalized_title = title.strip()
         if not normalized_title:
             raise ValueError("Task title must not be empty")
+        normalized_task_type = task_type.strip() if task_type is not None else None
+        normalized_task = task if task is not None else None
+        if (normalized_task_type is None) != (normalized_task is None):
+            raise ValueError("task_type and task must be provided together")
+        if normalized_task_type == "":
+            raise ValueError("Task type must not be empty")
+        if normalized_task is not None and not normalized_task.strip():
+            raise ValueError("Task content must not be empty")
 
         now = _timestamp()
         task_id = str(uuid.uuid4())
         with self._transaction() as connection:
             connection.execute(
                 """
-                INSERT INTO tasks (id, title, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO tasks (
+                    id, title, task_type, task, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, normalized_title, TaskStatus.PENDING.value, now, now),
+                (
+                    task_id,
+                    normalized_title,
+                    normalized_task_type,
+                    normalized_task,
+                    TaskStatus.PENDING.value,
+                    now,
+                    now,
+                ),
             )
             row = connection.execute(
                 "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -269,24 +303,39 @@ class TaskStore:
         worker_id: str,
         *,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        task_type: str | None = None,
     ) -> Task | None:
         normalized_worker_id = worker_id.strip()
         if not normalized_worker_id:
             raise ValueError("Worker identifier must not be empty")
+        normalized_task_type = task_type.strip() if task_type is not None else None
+        if normalized_task_type == "":
+            raise ValueError("Task type filter must not be empty")
 
         with self._transaction() as connection:
             now = _timestamp()
             lease_expires_at = _lease_expiry(lease_seconds)
             self._requeue_expired(connection, now)
-            row = connection.execute(
-                """
-                SELECT id FROM tasks
-                WHERE status = ?
-                ORDER BY created_at, id
-                LIMIT 1
-                """,
-                (TaskStatus.PENDING.value,),
-            ).fetchone()
+            if normalized_task_type is None:
+                row = connection.execute(
+                    """
+                    SELECT id FROM tasks
+                    WHERE status = ?
+                    ORDER BY created_at, id
+                    LIMIT 1
+                    """,
+                    (TaskStatus.PENDING.value,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT id FROM tasks
+                    WHERE status = ? AND task_type = ?
+                    ORDER BY created_at, id
+                    LIMIT 1
+                    """,
+                    (TaskStatus.PENDING.value, normalized_task_type),
+                ).fetchone()
             if row is None:
                 return None
 
